@@ -56,6 +56,10 @@ type rbacPolicy struct {
 // by parsePolicyCSV.
 const applicationsResource = "applications"
 
+// listAction is the ArgoCD RBAC action a subject needs on an application for it
+// to be included in list responses.
+const listAction = "get"
+
 // Define Prometheus metrics for HTTP request duration (milliseconds) and total request count.
 var requestDuration = prometheus.NewHistogramVec(
 	prometheus.HistogramOpts{
@@ -125,8 +129,9 @@ func main() {
 		duration := float64(time.Since(start).Milliseconds())
 		statusCodeStr := fmt.Sprintf("%d", rw.statusCode)
 
-		requestTotal.WithLabelValues(r.Method, r.URL.Path, statusCodeStr).Inc()
-		requestDuration.WithLabelValues(r.Method, r.URL.Path, statusCodeStr).Observe(duration)
+		method, path := metricLabels(r)
+		requestTotal.WithLabelValues(method, path, statusCodeStr).Inc()
+		requestDuration.WithLabelValues(method, path, statusCodeStr).Observe(duration)
 	})
 
 	// Expose Prometheus metrics endpoint
@@ -175,6 +180,32 @@ func main() {
 		log.Errorf("Graceful shutdown failed: %v", err)
 	}
 	log.Infoln("Proxy server stopped")
+}
+
+// metricLabels maps a request onto a small, fixed set of method and path label
+// values. Both are chosen by the (possibly unauthenticated) client, and every
+// distinct combination allocates a time series that is never freed, so using
+// them verbatim would let anyone exhaust the proxy's memory.
+func metricLabels(r *http.Request) (method, path string) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		method = r.Method
+	default:
+		method = "other"
+	}
+
+	switch {
+	case r.URL.Path == listApplicationsPath:
+		path = listApplicationsPath
+	case strings.HasPrefix(r.URL.Path, listApplicationsPath+"/"):
+		path = listApplicationsPath + "/*"
+	case strings.HasPrefix(r.URL.Path, "/api/"):
+		path = "/api/*"
+	default:
+		path = "other"
+	}
+	return method, path
 }
 
 // Custom response writer to capture status codes
@@ -747,14 +778,17 @@ func parsePolicyCSV(policyCSV string) (map[string]rbacPolicy, map[string]rbacPol
 		case fields[0] == "p" && len(fields) >= 5:
 			role := fields[1]
 			resource := fields[2]
-			// action := fields[3]
+			action := fields[3]
 			objectPattern := fields[4]
 			effect := "allow"
 			if len(fields) >= 6 && fields[5] != "" {
 				effect = strings.ToLower(fields[5])
 			}
 
-			if resource != applicationsResource {
+			// Listing requires "get", so a rule for another action (e.g. "sync")
+			// must neither reveal nor hide an application. ArgoCD matches both
+			// fields as globs, so "*" has to be honored, notably for deny rules.
+			if !matchesObjectPattern(resource, applicationsResource) || !matchesObjectPattern(action, listAction) {
 				continue
 			}
 
