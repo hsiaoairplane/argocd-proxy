@@ -828,3 +828,36 @@ func TestServeCachedList(t *testing.T) {
 		t.Errorf("stale If-None-Match should be 200, got %d", rec3.Code)
 	}
 }
+
+func TestParsePolicyCSVHonorsActionAndGlobs(t *testing.T) {
+	users, _ := parsePolicyCSV(`
+p, role:dev, applications, get, dev/*, allow
+p, role:dev, applications, sync, prod/*, allow
+p, role:dev, applications, delete, dev/*, deny
+p, role:dev, applications, *, wild/*, allow
+p, role:dev, *, get, secret/*, deny
+p, role:dev, applications, *, hidden/*, deny
+g, dev@example.com, role:dev
+`)
+	got := users["dev@example.com"]
+	want := rbacPolicy{allow: []string{"dev", "wild"}, deny: []string{"secret/*", "hidden/*"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("policy = %+v, want %+v", got, want)
+	}
+}
+
+func TestMetricLabelsAreBounded(t *testing.T) {
+	tests := []struct{ method, target, wantMethod, wantPath string }{
+		{http.MethodGet, "/api/v1/applications", http.MethodGet, "/api/v1/applications"},
+		{http.MethodGet, "/api/v1/applications/foo", http.MethodGet, "/api/v1/applications/*"},
+		{http.MethodGet, "/api/v1/applicationsets", http.MethodGet, "/api/*"},
+		{http.MethodGet, "/random-1234", http.MethodGet, "other"},
+		{"X-RANDOM", "/", "other", "other"},
+	}
+	for _, tt := range tests {
+		method, path := metricLabels(httptest.NewRequest(tt.method, tt.target, nil))
+		if method != tt.wantMethod || path != tt.wantPath {
+			t.Errorf("metricLabels(%s %s) = %q, %q; want %q, %q", tt.method, tt.target, method, path, tt.wantMethod, tt.wantPath)
+		}
+	}
+}
